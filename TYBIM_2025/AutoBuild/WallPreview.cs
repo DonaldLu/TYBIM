@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
@@ -9,7 +9,7 @@ namespace TYBIM_2025.AutoBuild
     internal sealed class WallPreview : Form
     {
         internal HashSet<WallRegionGeometry.Segment> Excluded { get; } = new();
-        internal WallPreview(List<LayersForm.CadWallLine> background, List<WallRegionGeometry.Segment> axes, int stories, List<WallRegionGeometry.Segment> additions, double? fixedWidth, HashSet<string> recommended, Action<HashSet<string>> recalculate)
+        internal WallPreview(List<LayersForm.CadWallLine> background, List<WallRegionGeometry.Segment> axes, int stories, List<WallRegionGeometry.Segment> additions, double? fixedWidth, HashSet<string> recommended, Action<HashSet<string>> recalculate, List<WallInsert> inserts, Dictionary<string, Autodesk.Revit.DB.FamilySymbol> types)
         {
             Text = $"自動翻牆預覽 ｜ 每層 {axes.Count} 道 × {stories} 層，預計建立 {axes.Count * stories} 道";
             StartPosition = FormStartPosition.CenterScreen;
@@ -26,7 +26,37 @@ namespace TYBIM_2025.AutoBuild
             canvas.Margin = Padding.Empty;
             body.Controls.Add(canvas, 0, 0);
             Controls.Add(body);
+            var grid = new DataGridView { Dock = DockStyle.Bottom, Height = 165, AllowUserToAddRows = false,
+                AllowUserToDeleteRows = false, RowHeadersVisible = false, EditMode = DataGridViewEditMode.EditOnEnter };
+            grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "位置／CAD 寬 mm", ReadOnly = true, Width = 205 });
+            var use = new DataGridViewComboBoxColumn { HeaderText = "門族型（依寬度預選）", Width = 300 };
+            use.Items.Add(WallInsert.Skip);
+            foreach (var name in types.Keys.OrderBy(x => x)) use.Items.Add(name);
+            grid.Columns.Add(use);
+            
+            
+            grid.EditingControlShowing += (sender,e) => {
+                if (e.Control is ComboBox combo) BeginInvoke(new Action(() => { if (combo.Focused) combo.DroppedDown = true; }));
+            };
+            var configure = new CheckBox { Text = "放置辨識出的門（底高 0 mm）", Checked = true, AutoSize = true };
+            footer.Controls.Add(configure);
+            grid.Visible = true;
+            configure.CheckedChanged += (sender,e) => { grid.Visible = configure.Checked; canvas.Invalidate(); };
+            Controls.Add(grid);
             Controls.Add(footer);
+            FormClosing += (sender,e) =>
+            {
+                if (DialogResult != DialogResult.OK) return;
+                if (!configure.Checked) { foreach (var c in inserts) c.Use = WallInsert.Skip; return; }
+                grid.EndEdit();
+                foreach (DataGridViewRow row in grid.Rows)
+                {
+                    var candidate = (WallInsert)row.Tag;
+                    candidate.Use = (string)row.Cells[1].Value;
+                    if (candidate.Use == WallInsert.Skip) continue;
+                    types.TryGetValue(candidate.Use,out candidate.Symbol);
+                }
+            };
             CancelButton = back;
             var choices = new CheckedListBox { Dock = DockStyle.Right, Width = 190, CheckOnClick = true };
             body.ColumnCount = 2;
@@ -55,6 +85,22 @@ namespace TYBIM_2025.AutoBuild
             void UpdateChoices()
             {
                 populating = true;
+                grid.EndEdit();
+                var saved = new Dictionary<(string, double, double, double, double), object[]>();
+                (string, double, double, double, double) Key(WallInsert c) =>
+                    (c.Kind, c.Span.A.X, c.Span.A.Y, c.Span.B.X, c.Span.B.Y);
+                foreach (DataGridViewRow old in grid.Rows)
+                    if (old.Tag is WallInsert previous)
+                        saved[Key(previous)] = new[] { old.Cells[1].Value };
+                grid.Rows.Clear();
+                for (int i = 0; i < inserts.Count; i++)
+                {
+                    var c = inserts[i];
+                    int row = grid.Rows.Add($"{i+1}　{c.Kind}　{c.Span.Length*304.8:F0}", c.DefaultType(types));
+                    grid.Rows[row].Tag = c;
+                    if (saved.TryGetValue(Key(c),out var values))
+                        grid.Rows[row].Cells[1].Value = values[0];
+                }
                 choices.Items.Clear();
                 for (int i = 0; i < additions.Count; i++)
                     choices.Items.Add($"柱面補判 {i + 1}（{additions[i].WidthMm} mm）", !Excluded.Contains(additions[i]));
@@ -112,6 +158,13 @@ namespace TYBIM_2025.AutoBuild
                     (float)(canvas.Height / 2.0 - (y - (top + bottom) / 2) * scale));
                 foreach (var line in background)
                     args.Graphics.DrawLine(Pens.LightGray, Map(line.Start.X, line.Start.Y), Map(line.End.X, line.End.Y));
+                if (configure.Checked)
+                    for (int i=0;i<inserts.Count;i++)
+                    {
+                        var span = inserts[i].Span;
+                        var mid = Map((span.A.X+span.B.X)/2,(span.A.Y+span.B.Y)/2);
+                        args.Graphics.DrawString((i+1).ToString(), Font, Brushes.Blue, mid);
+                    }
                 using var pen = new Pen(Color.Firebrick, 2);
                 using var fill = new SolidBrush(Color.FromArgb(75, Color.Firebrick));
                 using var inferredFill = new SolidBrush(Color.FromArgb(85, Color.DarkOrange));
@@ -133,3 +186,6 @@ namespace TYBIM_2025.AutoBuild
         }
     }
 }
+
+
+

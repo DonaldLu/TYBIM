@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -223,7 +223,7 @@ namespace TYBIM_2025.AutoBuild
             return best;
         }
 
-        internal static IEnumerable<Segment> DoubleDoorHosts(List<Segment> radii, List<Segment> axes)
+        internal static IEnumerable<Segment> DoubleDoorHosts(List<Segment> radii, List<Segment> axes, Action<Segment> record = null)
         {
             var leaves = radii.Where(s => s.Length >= 350 / 304.8 && s.Length <= 2400 / 304.8).ToList();
             for (int i = 0; i < leaves.Count; i++)
@@ -235,6 +235,8 @@ namespace TYBIM_2025.AutoBuild
                     if (Dot(Direction(a), Direction(b)) > -Math.Cos(Math.PI / 90) ||
                         LengthOf(a.B - b.B) > 60 / 304.8) continue;
                     var host = ExtendHost(new Segment(a.A, b.A), axes);
+                    var span = new Segment(a.A,b.A);
+                    if (host != null || axes.Any(axis => CoversDoor(axis,span))) record?.Invoke(span);
                     if (host != null) yield return host;
                 }
         }
@@ -287,6 +289,47 @@ namespace TYBIM_2025.AutoBuild
                 if (OpeningCoversGap(rails, host.A, Direction(host), host.Length, host.WidthMm / 304.8, tolerance))
                     yield return host;
             }
+        }
+        internal static bool CoversDoor(Segment wall, Segment leaf)
+        {
+            var d = Direction(wall);
+            if (Math.Abs(Cross(d,Direction(leaf))) > 0.035) return false;
+            double reach = wall.WidthMm / 609.6 + 0.03;
+            var a = leaf.A-wall.A;
+            var b = leaf.B-wall.A;
+            return Math.Max(Math.Abs(Cross(a,d)),Math.Abs(Cross(b,d))) <= reach &&
+                Math.Min(Dot(a,d),Dot(b,d)) >= -0.003 && Math.Max(Dot(a,d),Dot(b,d)) <= wall.Length+0.003;
+        }
+
+        internal static List<Segment> CleanWallAxes(List<Segment> axes, double tol)
+        {
+            // Preserve the first measured wall over coincident fallback geometry.
+            var kept = new List<Segment>();
+            foreach (var s in Merge(axes,tol))
+            {
+                if (Math.Abs(s.A.X-s.B.X)<=tol) s.B.X=s.A.X;
+                if (Math.Abs(s.A.Y-s.B.Y)<=tol) s.B.Y=s.A.Y;
+                if (s.Length<=tol) continue;
+                var d=Direction(s);
+                var pieces=new List<(double lo,double hi)> { (0,s.Length) };
+                foreach (var other in kept)
+                {
+                    var a=other.A-s.A; var b=other.B-s.A;
+                    if (Math.Max(Math.Abs(Cross(a,d)),Math.Abs(Cross(b,d)))>tol ||
+                        Math.Abs(Cross(d,Direction(other)))>0.001) continue;
+                    double lo=Math.Min(Dot(a,d),Dot(b,d)), hi=Math.Max(Dot(a,d),Dot(b,d));
+                    var remaining=new List<(double,double)>();
+                    foreach(var p in pieces)
+                    {
+                        if (hi<=p.lo || lo>=p.hi) { remaining.Add(p); continue; }
+                        if (lo-p.lo>tol) remaining.Add((p.lo,lo));
+                        if (p.hi-hi>tol) remaining.Add((hi,p.hi));
+                    }
+                    pieces=remaining;
+                }
+                foreach(var p in pieces) kept.Add(new Segment(s.A+d*p.lo,s.A+d*p.hi){WidthMm=s.WidthMm});
+            }
+            return kept;
         }
         internal static List<Segment> Merge(IEnumerable<Segment> source, double tolerance)
         {
@@ -542,3 +585,5 @@ namespace TYBIM_2025.AutoBuild
         }
     }
 }
+
+

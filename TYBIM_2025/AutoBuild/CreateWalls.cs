@@ -1,4 +1,4 @@
-using Autodesk.Revit.DB;
+﻿using Autodesk.Revit.DB;
 using Autodesk.Revit.UI;
 using System;
 using System.Collections.Generic;
@@ -62,9 +62,11 @@ namespace TYBIM_2025.AutoBuild
             var columnFaces = ColumnWallCaps.ReadFaces(doc, heights);
             var additions = new List<WallRegionGeometry.Segment>();
             int regions = 0, openEdges = 0, invalidLoops = 0, nonPlanar = 0, joinedOpenings = 0;
+            var inserts = new List<WallInsert>();
             void Recalculate(HashSet<string> selectedLayers)
             {
                 centerLines.Clear();
+                inserts.Clear();
                 additions.Clear();
                 regions = openEdges = invalidLoops = nonPlanar = joinedOpenings = 0;
                 unsupported = LayersForm.unsupportedWallCurves.Where(p => selectedLayers.Contains(p.Key)).Sum(p => p.Value);
@@ -133,9 +135,11 @@ namespace TYBIM_2025.AutoBuild
                         inferred.AddRange(supplemented.CenterLines);
                     }
                     var localAxes = centerLines.GetRange(firstAxis, centerLines.Count - firstAxis);
-                    centerLines.AddRange(WallRegionGeometry.OpeningHosts(openingRails, localAxes, tolerance));
-                    centerLines.AddRange(WallRegionGeometry.FramedOpeningHosts(openingRails, input,
-                        centerLines.GetRange(firstAxis, centerLines.Count - firstAxis), maxThickness, tolerance));
+                    foreach (var span in WallRegionGeometry.OpeningHosts(openingRails, localAxes, tolerance))
+                    { centerLines.Add(span); WallInsert.Add(inserts, span, "用途待確認", new List<WallRegionGeometry.Segment>()); }
+                    foreach (var span in WallRegionGeometry.FramedOpeningHosts(openingRails, input,
+                        centerLines.GetRange(firstAxis, centerLines.Count - firstAxis), maxThickness, tolerance))
+                    { centerLines.Add(span); WallInsert.Add(inserts, span, "用途待確認", new List<WallRegionGeometry.Segment>()); }
                     var swingRadii = new List<WallRegionGeometry.Segment>();
                     foreach (var radius in LayersForm.doorRadii.Where(r => r.ImportId == import.Key && selectedLayers.Contains(r.Layer)))
                     {
@@ -145,9 +149,14 @@ namespace TYBIM_2025.AutoBuild
                         var extension = WallRegionGeometry.SwingHost(gap, localAxes);
                         if (extension != null) centerLines.Add(extension);
                     }
-                    centerLines.AddRange(WallRegionGeometry.DoubleDoorHosts(swingRadii, localAxes));
+                    centerLines.AddRange(WallRegionGeometry.DoubleDoorHosts(swingRadii, localAxes, span => WallInsert.Add(inserts, span, "雙開門", swingRadii)));
+                    foreach (var r in swingRadii.Where(r => WallRegionGeometry.SwingHost(r, localAxes) != null || localAxes.Any(axis => WallRegionGeometry.CoversDoor(axis, r))))
+                        WallInsert.Add(inserts, r, "單開門", swingRadii);
+                    foreach (var g in pairs.Gaps)
+                        WallInsert.Add(inserts, new WallRegionGeometry.Segment(g.Start,g.End), "用途待確認", swingRadii);
+
                 }
-                var merged = WallRegionGeometry.Merge(centerLines, tolerance).Where(s => s.Length > minimumLength).ToList();
+                var merged = WallRegionGeometry.CleanWallAxes(centerLines, tolerance).Where(s => s.Length > minimumLength).ToList();
                 centerLines.Clear();
                 centerLines.AddRange(merged);
 
@@ -169,7 +178,7 @@ namespace TYBIM_2025.AutoBuild
             Recalculate(selected);
             using (var iconStream = typeof(CreateWalls).Assembly.GetManifestResourceStream("TYBIM.WindowIcon"))
             using (var icon = new System.Drawing.Icon(iconStream))
-            using (var preview = new WallPreview(LayersForm.wallLines, centerLines, stories.Count - 1, additions, automatic ? null : type.Width, selected, Recalculate))
+            using (var preview = new WallPreview(LayersForm.wallLines, centerLines, stories.Count - 1, additions, automatic ? null : type.Width, selected, Recalculate, inserts, WallInsert.Types(doc)))
             {
                 preview.Icon = icon;
                 if (preview.ShowDialog() != System.Windows.Forms.DialogResult.OK) return;
@@ -229,10 +238,18 @@ namespace TYBIM_2025.AutoBuild
                 if (newWalls.Count > 0 && !RestoreEnds(doc, newWalls))
                     foreach (var wall in newWalls)
                         if (!RestoreEnds(doc, new[] { wall })) deferred++;
+                int placed = 0, skipped = 0;
+                foreach (var level in stories.Take(stories.Count - 1))
+                    foreach (var insert in inserts.Where(x => x.Use != WallInsert.Skip))
+                    {
+                        try { insert.Place(doc, level, newWalls); placed++; }
+                        catch (Autodesk.Revit.Exceptions.RegenerationFailedException) { throw; }
+                        catch (Exception ex) { skipped++; if (errors.Count < 6) errors.Add(level.Name + " / " + insert.Kind + "：" + ex.Message); }
+                    }
                 if (group.Assimilate() != TransactionStatus.Committed)
                     throw new InvalidOperationException("自動翻牆交易群組未成功提交。");
                 TaskDialog.Show("自動翻牆", "已生成 " + count + " 道牆；封閉邊界 " + regions + " 個；已連接開口 " + joinedOpenings + " 處。\n" +
-                    "略過未封閉線段：" + openEdges + "；無效邊界：" + invalidLoops + "；非水平線段：" + nonPlanar +
+                    "門已放置：" + placed + "；略過：" + skipped + "\n略過未封閉線段：" + openEdges + "；無效邊界：" + invalidLoops + "；非水平線段：" + nonPlanar +
                     "；已略過的 CAD 曲線：" + unsupported + "；保留未開放接合的牆：" + deferred + "；建牆失敗：" + failed + (errors.Count == 0 ? "" : "\n" + string.Join("\n", errors)));
             }
             catch (Autodesk.Revit.Exceptions.OperationCanceledException) { throw; }
@@ -310,3 +327,6 @@ namespace TYBIM_2025.AutoBuild
         public string GetName() { return "自動翻牆"; }
     }
 }
+
+
+
